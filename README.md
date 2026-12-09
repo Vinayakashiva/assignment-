@@ -112,6 +112,16 @@ To use a GPU with `large-v3`, set `WHISPER_MODEL_SIZE=large-v3`, `WHISPER_DEVICE
 
 ## Local Development Setup
 
+### Quick One-Command Local Run (Windows)
+
+Run migrations + backend + frontend together in one terminal (PowerShell or CMD):
+
+```cmd
+.\start.bat
+```
+
+Open `http://localhost:5173` (backend API docs at `http://localhost:8000/docs`). Press `Ctrl+C` to stop both servers.
+
 ### 1. Backend (Python 3.11)
 
 **Windows CMD:**
