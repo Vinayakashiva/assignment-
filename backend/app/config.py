@@ -1,0 +1,54 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+from typing import List
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed application settings backed by environment variables / .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    APP_NAME: str = "Speech to Text"
+    APP_ENV: str = "development"
+    LOG_LEVEL: str = "INFO"
+
+    DATABASE_URL: str = "postgresql+psycopg2://postgres:postgres@localhost:5432/speech_to_text"
+
+    # faster-whisper settings
+    WHISPER_MODEL_SIZE: str = "small"
+    WHISPER_DEVICE: str = "auto"  # "auto" | "cpu" | "cuda"
+    WHISPER_COMPUTE_TYPE: str = "auto"  # "auto" | "int8" | "float16" | "float32"
+    WHISPER_BEAM_SIZE: int = 3
+    WHISPER_INITIAL_PROMPT: str = (
+        "Haan, main kal meeting mein aaunga, but pehle project update bhejna hai. "
+        "Please share the deck once it is ready."
+    )
+    LOAD_MODEL_ON_STARTUP: bool = True
+
+    # Real-time VAD & streaming buffer tuning
+    SAMPLE_RATE: int = 16000
+    VAD_SILENCE_MS: int = 700
+    PARTIAL_INTERVAL_MS: int = 1200
+    MIN_SPEECH_MS: int = 400
+    MAX_BUFFER_SECONDS: int = 30
+
+    # CORS
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+
+    @property
+    def cors_origins_list(self) -> List[str]:
+        """Parse comma-separated CORS origins."""
+        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()
