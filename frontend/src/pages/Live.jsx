@@ -18,6 +18,7 @@ export default function Live({ notify, onOpenDashboard }) {
   // Transcript state
   const [finalSegments, setFinalSegments] = useState([]);
   const [partialText, setPartialText] = useState("");
+  const [isProcessing, setIsProcessing] = useState(false);
   const [detectedLanguage, setDetectedLanguage] = useState("");
   const [lastConfidence, setLastConfidence] = useState(null);
   const [savedSessionId, setSavedSessionId] = useState(null);
@@ -71,8 +72,10 @@ export default function Live({ notify, onOpenDashboard }) {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "partial") {
+          setIsProcessing(false);
           setPartialText(msg.text || "");
         } else if (msg.type === "final") {
+          setIsProcessing(false);
           setPartialText("");
           if (msg.text) {
             setFinalSegments((prev) => [...prev, msg.text]);
@@ -84,11 +87,17 @@ export default function Live({ notify, onOpenDashboard }) {
             notify?.(`Saved to History (#${msg.id})`, "success");
           }
         } else if (msg.type === "status") {
-          if (msg.status === "stopped" && msg.session_id) {
-            setSavedSessionId(msg.session_id);
-            notify?.(`Session #${msg.session_id} saved`, "success");
+          if (msg.status === "processing") {
+            setIsProcessing(true);
+          } else if (msg.status === "stopped") {
+            setIsProcessing(false);
+            if (msg.session_id) {
+              setSavedSessionId(msg.session_id);
+              notify?.(`Session #${msg.session_id} saved`, "success");
+            }
           }
         } else if (msg.type === "error") {
+          setIsProcessing(false);
           setWsError(msg.message || "Streaming error");
           notify?.(msg.message || "Transcription error", "error");
         }
@@ -437,6 +446,9 @@ export default function Live({ notify, onOpenDashboard }) {
           >
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
               <strong>Live Transcript</strong>
+              {isProcessing && (
+                <span className="badge badge-hi">Transcribing...</span>
+              )}
               {detectedLanguage && (
                 <span className="badge">Detected: {detectedLanguage}</span>
               )}

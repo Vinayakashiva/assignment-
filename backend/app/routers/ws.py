@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -122,6 +123,7 @@ async def _finalize_buffer(
     if speech_span_ms < settings.MIN_SPEECH_MS and force_vad_ms is None:
         return
 
+    await _send_json_safe(websocket, {"type": "status", "status": "processing"})
     result = await asyncio.to_thread(
         stt.transcribe_audio,
         audio_slice,
@@ -161,6 +163,7 @@ async def websocket_transcribe(websocket: WebSocket) -> None:
         partial_sample_threshold = int(
             settings.PARTIAL_INTERVAL_MS * settings.SAMPLE_RATE / 1000
         )
+        dynamic_partial_samples = partial_sample_threshold
         max_buffer_samples = int(settings.MAX_BUFFER_SECONDS * settings.SAMPLE_RATE)
         min_eval_samples = int(0.45 * settings.SAMPLE_RATE)
         preroll_samples = int(0.5 * settings.SAMPLE_RATE)
@@ -215,12 +218,13 @@ async def websocket_transcribe(websocket: WebSocket) -> None:
                     if speech_span_ms >= settings.MIN_SPEECH_MS:
                         await _finalize_buffer(websocket, state, stt, buf_snapshot)
                 elif (
-                    since_partial >= partial_sample_threshold
+                    since_partial >= dynamic_partial_samples
                     and speech_span_ms >= settings.MIN_SPEECH_MS
                 ):
-                    async with buffer_lock:
-                        state.samples_since_partial = 0
-
+                    await _send_json_safe(
+                        websocket, {"type": "status", "status": "processing"}
+                    )
+                    started_at = time.monotonic()
                     result = await asyncio.to_thread(
                         stt.transcribe_audio,
                         buf_snapshot,
@@ -228,6 +232,15 @@ async def websocket_transcribe(websocket: WebSocket) -> None:
                         beam_size=1,
                         romanize=state.romanize,
                     )
+                    elapsed_s = time.monotonic() - started_at
+                    # Adapt partial interval on slower CPUs so pauses finalize promptly.
+                    dynamic_partial_samples = max(
+                        partial_sample_threshold,
+                        int(min(6.0, elapsed_s * 1.5) * settings.SAMPLE_RATE),
+                    )
+                    async with buffer_lock:
+                        state.samples_since_partial = 0
+
                     if result.text and result.text != state.last_partial_text:
                         state.last_partial_text = result.text
                         await _send_json_safe(
