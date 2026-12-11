@@ -48,6 +48,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -55,6 +56,12 @@ app.add_middleware(
 
 app.include_router(transcriptions_router)
 app.include_router(ws_router)
+
+
+@app.get("/", tags=["health"])
+def root() -> dict:
+    """Root endpoint pointing to health and OpenAPI documentation."""
+    return {"status": "ok", "app": settings.APP_NAME, "health": "/health", "docs": "/docs"}
 
 
 @app.get("/health", tags=["health"])

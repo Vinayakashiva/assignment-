@@ -241,3 +241,15 @@ def test_stt_auto_device_falls_back_to_cpu_without_cublas(
     svc = STTService(Settings(WHISPER_DEVICE="auto", WHISPER_COMPUTE_TYPE="auto"))
     monkeypatch.setattr(svc, "_cuda_runtime_available", lambda: False)
     assert svc._resolve_device_and_compute() == ("cpu", "int8")
+
+
+def test_vercel_cors_origin_allowed(client: TestClient) -> None:
+    res = client.options(
+        "/api/transcriptions",
+        headers={
+            "Origin": "https://assignment-zh25.vercel.app",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == "https://assignment-zh25.vercel.app"
