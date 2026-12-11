@@ -1,10 +1,20 @@
 """Application configuration loaded from environment variables."""
 
+import os
 from functools import lru_cache
 from typing import List
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_database_url() -> str:
+    """Resolve DATABASE_URL with fallback to Vercel/Neon POSTGRES_URL."""
+    return (
+        os.getenv("DATABASE_URL")
+        or os.getenv("POSTGRES_URL")
+        or "postgresql+psycopg2://postgres:postgres@localhost:5432/speech_to_text"
+    )
 
 
 class Settings(BaseSettings):
@@ -20,20 +30,27 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     LOG_LEVEL: str = "INFO"
 
-    DATABASE_URL: str = "postgresql+psycopg2://postgres:postgres@localhost:5432/speech_to_text"
+    DATABASE_URL: str = _default_database_url()
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
-        """Normalize Render/Heroku 'postgres://' or 'postgresql://' URLs to psycopg2."""
-        if isinstance(value, str):
-            if value.startswith("postgres://"):
-                return "postgresql+psycopg2://" + value[len("postgres://") :]
-            if value.startswith("postgresql://"):
-                return "postgresql+psycopg2://" + value[len("postgresql://") :]
+        """Normalize Neon/Render 'postgres://' or 'postgresql://' URLs to psycopg2."""
+        if not value or not isinstance(value, str):
+            return _default_database_url()
+        value = value.strip()
+        if value.startswith("postgres://"):
+            return "postgresql+psycopg2://" + value[len("postgres://") :]
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg2://" + value[len("postgresql://") :]
         return value
 
-    # faster-whisper settings
+    # STT provider ("auto" | "groq" | "local")
+    STT_PROVIDER: str = "auto"
+    GROQ_API_KEY: str = ""
+    GROQ_WHISPER_MODEL: str = "whisper-large-v3-turbo"
+
+    # faster-whisper local settings
     WHISPER_MODEL_SIZE: str = "small"
     WHISPER_DEVICE: str = "auto"  # "auto" | "cpu" | "cuda"
     WHISPER_COMPUTE_TYPE: str = "auto"  # "auto" | "int8" | "float16" | "float32"
@@ -54,6 +71,19 @@ class Settings(BaseSettings):
     # CORS
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
     CORS_ORIGIN_REGEX: str = r"^https://[a-zA-Z0-9-]+\.vercel\.app$"
+
+    @property
+    def is_vercel(self) -> bool:
+        return bool(os.getenv("VERCEL"))
+
+    @property
+    def effective_stt_provider(self) -> str:
+        provider = self.STT_PROVIDER.lower().strip()
+        if provider in ("groq", "local"):
+            return provider
+        if self.GROQ_API_KEY.strip() or self.is_vercel:
+            return "groq"
+        return "local"
 
     @property
     def cors_origins_list(self) -> List[str]:

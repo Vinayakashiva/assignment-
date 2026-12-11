@@ -110,6 +110,21 @@ To use a GPU with `large-v3`, set `WHISPER_MODEL_SIZE=large-v3`, `WHISPER_DEVICE
 
 ---
 
+## Single-Project Cloud Deployment (Vercel + Neon Postgres + Groq Whisper)
+
+You can deploy both the React frontend and FastAPI backend together in **one Vercel project** using [vercel.json](vercel.json) and [api/index.py](api/index.py):
+
+1. Create a free PostgreSQL database on [Neon](https://neon.tech) and copy its `DATABASE_URL` (`postgresql://...?sslmode=require`).
+2. Create a free API key at [Groq Console](https://console.groq.com/keys) (`GROQ_API_KEY`).
+3. Import the repository root (`.`) on Vercel (leave **Root Directory** as `./`, since `vercel.json` builds `frontend/` and routes `/api/*`, `/health`, and `/docs` to `api/index.py`).
+4. Add environment variables in Vercel:
+   - `DATABASE_URL` = your Neon Postgres connection string
+   - `GROQ_API_KEY` = your Groq API key
+   - `GROQ_WHISPER_MODEL` = `whisper-large-v3-turbo` *(optional)*
+5. Deploy — the frontend automatically detects serverless mode via `/health` and streams browser-VAD WAV chunks to `POST /api/transcribe-chunk` (~0.3s latency).
+
+---
+
 ## Local Development Setup
 
 ### Quick One-Command Local Run (Windows)

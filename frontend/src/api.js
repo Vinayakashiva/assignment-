@@ -18,6 +18,40 @@ async function handleResponse(res) {
   return body;
 }
 
+export async function getHealth() {
+  const res = await fetch(`${API_BASE}/health`);
+  return handleResponse(res);
+}
+
+export async function transcribeAudioChunk({
+  wavBlob,
+  language = "auto",
+  romanize = false,
+  isFinal = true,
+  saveSession = true,
+  sessionId = null,
+  title = "",
+}) {
+  const form = new FormData();
+  form.append("file", wavBlob, "chunk.wav");
+  form.append("language", language);
+  form.append("romanize", String(Boolean(romanize)));
+  form.append("is_final", String(Boolean(isFinal)));
+  form.append("save_session", String(Boolean(saveSession)));
+  if (sessionId != null) {
+    form.append("session_id", String(sessionId));
+  }
+  if (title && title.trim()) {
+    form.append("title", title.trim());
+  }
+
+  const res = await fetch(`${API_BASE}/api/transcribe-chunk`, {
+    method: "POST",
+    body: form,
+  });
+  return handleResponse(res);
+}
+
 export async function listTranscriptions({
   page = 1,
   pageSize = 10,

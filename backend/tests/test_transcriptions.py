@@ -16,6 +16,7 @@ os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 from app.config import Settings  # noqa: E402
 from app.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.routers import stt_http as stt_http_router  # noqa: E402
 from app.routers import ws as ws_router  # noqa: E402
 from app.services.stt import STTService, TranscriptionResult, transliterate_devanagari_to_roman  # noqa: E402
 
@@ -253,3 +254,69 @@ def test_vercel_cors_origin_allowed(client: TestClient) -> None:
     )
     assert res.status_code == 200
     assert res.headers.get("access-control-allow-origin") == "https://assignment-zh25.vercel.app"
+
+
+def test_http_transcribe_chunk_partial_and_final_session_save(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POST /api/transcribe-chunk handles partial and session-grouped final saves."""
+
+    class FakeHttpSTT:
+        def transcribe_wav_bytes(
+            self,
+            wav_bytes: bytes,
+            filename: str = "audio.wav",
+            language: str = "auto",
+            romanize: bool = False,
+            beam_size=None,
+        ) -> TranscriptionResult:
+            return TranscriptionResult(
+                text="Haan kal meeting hai",
+                language="hi",
+                confidence=0.93,
+                duration_seconds=1.5,
+            )
+
+    monkeypatch.setattr(stt_http_router, "get_stt_service", lambda: FakeHttpSTT())
+
+    # 1. Partial chunk should NOT persist to DB
+    partial_res = client.post(
+        "/api/transcribe-chunk",
+        files={"file": ("chunk.wav", b"RIFFfakewavbytes", "audio/wav")},
+        data={"language": "auto", "is_final": "false", "save_session": "true"},
+    )
+    assert partial_res.status_code == 200
+    assert partial_res.json()["type"] == "partial"
+    assert partial_res.json()["text"] == "Haan kal meeting hai"
+    assert client.get("/api/transcriptions").json()["total"] == 0
+
+    # 2. First final chunk creates a new session record
+    final1 = client.post(
+        "/api/transcribe-chunk",
+        files={"file": ("chunk.wav", b"RIFFfakewavbytes", "audio/wav")},
+        data={"language": "auto", "is_final": "true", "save_session": "true", "title": "Standup"},
+    )
+    assert final1.status_code == 200
+    body1 = final1.json()
+    assert body1["type"] == "final"
+    session_id = body1["id"]
+    assert session_id >= 1
+
+    # 3. Second final chunk with session_id appends to the same record
+    final2 = client.post(
+        "/api/transcribe-chunk",
+        files={"file": ("chunk.wav", b"RIFFfakewavbytes", "audio/wav")},
+        data={
+            "language": "auto",
+            "is_final": "true",
+            "save_session": "true",
+            "session_id": str(session_id),
+        },
+    )
+    assert final2.status_code == 200
+    assert final2.json()["id"] == session_id
+
+    saved = client.get(f"/api/transcriptions/{session_id}").json()
+    assert saved["title"] == "Standup"
+    assert saved["text"] == "Haan kal meeting hai Haan kal meeting hai"
+    assert saved["duration_seconds"] == pytest.approx(3.0)

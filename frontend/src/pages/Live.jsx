@@ -1,9 +1,66 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getWebSocketUrl } from "../api.js";
+import { getHealth, getWebSocketUrl, transcribeAudioChunk } from "../api.js";
 import workletUrl from "../audio/worklet.js?url";
 
+/**
+ * Wrap an array of Int16Array 16 kHz mono PCM chunks into a standard WAV Blob.
+ */
+function encodePcm16Wav(chunks, sampleRate = 16000) {
+  let totalSamples = 0;
+  for (const chunk of chunks) {
+    totalSamples += chunk.length;
+  }
+
+  const dataByteLength = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM format chunk size
+  view.setUint16(20, 1, true); // PCM = 1
+  view.setUint16(22, 1, true); // Mono = 1
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeAscii(36, "data");
+  view.setUint32(40, dataByteLength, true);
+
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      view.setInt16(offset, chunk[i], true);
+      offset += 2;
+    }
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function computeInt16Rms(int16View) {
+  if (!int16View || int16View.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < int16View.length; i++) {
+    const s = int16View[i] / 32768;
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / int16View.length);
+}
+
 export default function Live({ notify, onOpenDashboard }) {
+  const [transportMode, setTransportMode] = useState("checking"); // checking | ws | http
   const [wsStatus, setWsStatus] = useState("connecting"); // connecting | connected | disconnected | error
+  const [cloudReady, setCloudReady] = useState(true);
+  const [modelName, setModelName] = useState("");
   const [isRecording, setIsRecording] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [micError, setMicError] = useState("");
@@ -23,6 +80,7 @@ export default function Live({ notify, onOpenDashboard }) {
   const [lastConfidence, setLastConfidence] = useState(null);
   const [savedSessionId, setSavedSessionId] = useState(null);
 
+  // Refs for WebSocket & audio pipeline
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const audioContextRef = useRef(null);
@@ -30,6 +88,20 @@ export default function Live({ notify, onOpenDashboard }) {
   const streamRef = useRef(null);
   const isRecordingRef = useRef(false);
   const shouldReconnectRef = useRef(true);
+
+  // Refs for HTTP chunk streaming + browser-side VAD
+  const pcmChunksRef = useRef([]);
+  const prerollChunksRef = useRef([]);
+  const speechDetectedRef = useRef(false);
+  const silenceMsRef = useRef(0);
+  const sincePartialMsRef = useRef(0);
+  const httpInFlightRef = useRef(false);
+  const httpSessionIdRef = useRef(null);
+
+  const settingsRef = useRef({ language, romanize, saveSession, sessionTitle });
+  useEffect(() => {
+    settingsRef.current = { language, romanize, saveSession, sessionTitle };
+  }, [language, romanize, saveSession, sessionTitle]);
 
   useEffect(() => {
     isRecordingRef.current = isRecording;
@@ -54,15 +126,15 @@ export default function Live({ notify, onOpenDashboard }) {
     ws.onopen = () => {
       setWsStatus("connected");
       setWsError("");
-      // If mic was already capturing across a reconnect, re-announce start
       if (isRecordingRef.current) {
+        const cur = settingsRef.current;
         ws.send(
           JSON.stringify({
             type: "start",
-            language,
-            romanize,
-            save_session: saveSession,
-            title: sessionTitle.trim() || undefined,
+            language: cur.language,
+            romanize: cur.romanize,
+            save_session: cur.saveSession,
+            title: cur.sessionTitle.trim() || undefined,
           })
         );
       }
@@ -119,11 +191,36 @@ export default function Live({ notify, onOpenDashboard }) {
         }, 2000);
       }
     };
-  }, [language, notify, romanize, saveSession, sessionTitle]);
+  }, [notify]);
 
-  useEffect(() => {
+  const initTransport = useCallback(async () => {
+    setWsError("");
+    try {
+      const health = await getHealth();
+      setModelName(health?.whisper_model || "");
+      if (health && health.websocket_supported === false) {
+        setTransportMode("http");
+        const configured = health.groq_configured !== false;
+        setCloudReady(configured);
+        setWsStatus("connected");
+        if (!configured) {
+          setWsError(
+            "GROQ_API_KEY is not configured on the server. Add GROQ_API_KEY in Vercel Environment Variables and redeploy."
+          );
+        }
+        return;
+      }
+    } catch {
+      // Fall back to WebSocket attempt if /health is unreachable
+    }
+
+    setTransportMode("ws");
     shouldReconnectRef.current = true;
     connectWebSocket();
+  }, [connectWebSocket]);
+
+  useEffect(() => {
+    initTransport();
     return () => {
       shouldReconnectRef.current = false;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
@@ -136,9 +233,13 @@ export default function Live({ notify, onOpenDashboard }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Push live language / transliteration changes to active session
+  // Push live language / transliteration changes to active WebSocket session
   useEffect(() => {
-    if (isRecording && wsRef.current?.readyState === WebSocket.OPEN) {
+    if (
+      transportMode === "ws" &&
+      isRecording &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
       wsRef.current.send(
         JSON.stringify({
           type: "config",
@@ -147,7 +248,107 @@ export default function Live({ notify, onOpenDashboard }) {
         })
       );
     }
-  }, [language, romanize, isRecording]);
+  }, [language, romanize, isRecording, transportMode]);
+
+  const sendHttpChunk = useCallback(
+    async (chunksToSend, isFinal) => {
+      if (!chunksToSend || chunksToSend.length === 0) return;
+      httpInFlightRef.current = true;
+      setIsProcessing(true);
+      try {
+        const wavBlob = encodePcm16Wav(chunksToSend, 16000);
+        const cur = settingsRef.current;
+        const res = await transcribeAudioChunk({
+          wavBlob,
+          language: cur.language,
+          romanize: cur.romanize,
+          isFinal,
+          saveSession: cur.saveSession,
+          sessionId: httpSessionIdRef.current,
+          title: cur.sessionTitle,
+        });
+
+        setWsError("");
+        if (!isFinal) {
+          if (isRecordingRef.current && res?.text) {
+            setPartialText(res.text);
+          }
+        } else {
+          setPartialText("");
+          if (res?.text) {
+            setFinalSegments((prev) => [...prev, res.text]);
+          }
+          if (res?.language) setDetectedLanguage(res.language);
+          if (res?.confidence != null) setLastConfidence(res.confidence);
+          if (res?.id != null) {
+            if (cur.saveSession) {
+              httpSessionIdRef.current = res.id;
+            }
+            setSavedSessionId(res.id);
+            notify?.(`Saved to History (#${res.id})`, "success");
+          }
+        }
+      } catch (err) {
+        setWsError(err.message || "Transcription request failed");
+        notify?.(err.message || "Transcription failed", "error");
+      } finally {
+        httpInFlightRef.current = false;
+        setIsProcessing(false);
+      }
+    },
+    [notify]
+  );
+
+  function handleHttpPcmChunk(arrayBuffer) {
+    const int16 = new Int16Array(arrayBuffer);
+    if (int16.length === 0) return;
+
+    const rms = computeInt16Rms(int16);
+    const SPEECH_THRESHOLD = 0.008;
+
+    if (rms >= SPEECH_THRESHOLD) {
+      if (!speechDetectedRef.current) {
+        if (prerollChunksRef.current.length > 0) {
+          pcmChunksRef.current.push(...prerollChunksRef.current);
+          prerollChunksRef.current = [];
+        }
+        speechDetectedRef.current = true;
+      }
+      pcmChunksRef.current.push(int16);
+      silenceMsRef.current = 0;
+      sincePartialMsRef.current += 250;
+    } else if (speechDetectedRef.current) {
+      pcmChunksRef.current.push(int16);
+      silenceMsRef.current += 250;
+    } else {
+      prerollChunksRef.current.push(int16);
+      if (prerollChunksRef.current.length > 2) {
+        prerollChunksRef.current.shift();
+      }
+      return;
+    }
+
+    if (httpInFlightRef.current || !speechDetectedRef.current) {
+      return;
+    }
+
+    const totalMs = pcmChunksRef.current.length * 250;
+    const pauseDetected = silenceMsRef.current >= 750;
+    const maxBufferReached = totalMs >= 25000;
+
+    if ((pauseDetected || maxBufferReached) && totalMs >= 450) {
+      const toFinalize = pcmChunksRef.current;
+      pcmChunksRef.current = [];
+      speechDetectedRef.current = false;
+      silenceMsRef.current = 0;
+      sincePartialMsRef.current = 0;
+      sendHttpChunk(toFinalize, true);
+    } else if (sincePartialMsRef.current >= 1500 && totalMs >= 500) {
+      const snapshot = [...pcmChunksRef.current];
+      sincePartialMsRef.current = 0;
+      sendHttpChunk(snapshot, false);
+    }
+  }
 
   function stopAudioPipeline() {
     if (workletNodeRef.current) {
@@ -181,9 +382,16 @@ export default function Live({ notify, onOpenDashboard }) {
       return;
     }
 
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      connectWebSocket();
-      setWsError("Connecting to transcription server... please try again in a moment.");
+    if (transportMode === "ws") {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        connectWebSocket();
+        setWsError("Connecting to transcription server... please try again in a moment.");
+        return;
+      }
+    } else if (transportMode === "http" && !cloudReady) {
+      setWsError(
+        "GROQ_API_KEY is not configured on the server. Add it in Vercel Environment Variables and redeploy."
+      );
       return;
     }
 
@@ -201,6 +409,9 @@ export default function Live({ notify, onOpenDashboard }) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const audioContext = new AudioCtx();
       audioContextRef.current = audioContext;
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
 
       if (!audioContext.audioWorklet) {
         throw new Error("AudioWorklet is not supported in this browser.");
@@ -212,19 +423,27 @@ export default function Live({ notify, onOpenDashboard }) {
       const workletNode = new AudioWorkletNode(audioContext, "pcm16-downsampler");
       workletNodeRef.current = workletNode;
 
-      // Connect through a silent gain node so Chrome keeps the AudioWorklet running
       const silentGain = audioContext.createGain();
       silentGain.gain.value = 0;
 
-      wsRef.current.send(
-        JSON.stringify({
-          type: "start",
-          language,
-          romanize,
-          save_session: saveSession,
-          title: sessionTitle.trim() || undefined,
-        })
-      );
+      if (transportMode === "ws") {
+        wsRef.current.send(
+          JSON.stringify({
+            type: "start",
+            language,
+            romanize,
+            save_session: saveSession,
+            title: sessionTitle.trim() || undefined,
+          })
+        );
+      } else {
+        pcmChunksRef.current = [];
+        prerollChunksRef.current = [];
+        speechDetectedRef.current = false;
+        silenceMsRef.current = 0;
+        sincePartialMsRef.current = 0;
+        httpSessionIdRef.current = null;
+      }
 
       workletNode.port.onmessage = (event) => {
         const data = event.data;
@@ -233,8 +452,12 @@ export default function Live({ notify, onOpenDashboard }) {
           const pct = Math.min(100, Math.round(data.rms * 380));
           setMicLevel(pct);
         } else if (data.type === "audio") {
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(data.buffer);
+          if (transportMode === "ws") {
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              wsRef.current.send(data.buffer);
+            }
+          } else {
+            handleHttpPcmChunk(data.buffer);
           }
         }
       };
@@ -262,13 +485,27 @@ export default function Live({ notify, onOpenDashboard }) {
   function stopRecording() {
     stopAudioPipeline();
     setIsRecording(false);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      // Give the flushed tail chunk a moment to queue before sending stop
+    if (transportMode === "ws") {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        setTimeout(() => {
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: "stop" }));
+          }
+        }, 60);
+      }
+    } else {
       setTimeout(() => {
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "stop" }));
+        const remaining = pcmChunksRef.current;
+        const hadSpeech = speechDetectedRef.current;
+        pcmChunksRef.current = [];
+        prerollChunksRef.current = [];
+        speechDetectedRef.current = false;
+        silenceMsRef.current = 0;
+        sincePartialMsRef.current = 0;
+        if (hadSpeech && remaining.length >= 2) {
+          sendHttpChunk(remaining, true);
         }
-      }, 60);
+      }, 80);
     }
   }
 
@@ -286,6 +523,7 @@ export default function Live({ notify, onOpenDashboard }) {
     setDetectedLanguage("");
     setLastConfidence(null);
     setSavedSessionId(null);
+    httpSessionIdRef.current = null;
   }
 
   async function handleCopyLive() {
@@ -301,6 +539,26 @@ export default function Live({ notify, onOpenDashboard }) {
 
   const combinedFinalText = finalSegments.join(" ");
 
+  const statusBadgeText =
+    transportMode === "http"
+      ? cloudReady
+        ? `Cloud STT ready${modelName ? ` (${modelName})` : ""}`
+        : "Cloud STT: missing GROQ_API_KEY"
+      : transportMode === "checking"
+        ? "Connecting..."
+        : `WS: ${wsStatus}`;
+
+  const statusDotClass =
+    transportMode === "http"
+      ? cloudReady
+        ? "connected"
+        : "active"
+      : wsStatus === "connected"
+        ? "connected"
+        : isRecording
+          ? "active"
+          : "";
+
   return (
     <div>
       <div className="page-header">
@@ -314,14 +572,10 @@ export default function Live({ notify, onOpenDashboard }) {
 
         <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
           <span className="badge badge-muted">
-            <span
-              className={`rec-dot ${
-                wsStatus === "connected" ? "connected" : isRecording ? "active" : ""
-              }`}
-            />
-            WS: {wsStatus}
+            <span className={`rec-dot ${statusDotClass}`} />
+            {statusBadgeText}
           </span>
-          {wsStatus !== "connected" && (
+          {transportMode === "ws" && wsStatus !== "connected" && (
             <button className="btn btn-sm" onClick={connectWebSocket}>
               Reconnect
             </button>
@@ -341,8 +595,11 @@ export default function Live({ notify, onOpenDashboard }) {
       {wsError && (
         <div className="alert alert-warning" role="alert">
           <span>{wsError}</span>
-          <button className="btn btn-sm" onClick={connectWebSocket}>
-            Reconnect
+          <button
+            className="btn btn-sm"
+            onClick={transportMode === "ws" ? connectWebSocket : initTransport}
+          >
+            {transportMode === "ws" ? "Reconnect" : "Retry"}
           </button>
         </div>
       )}

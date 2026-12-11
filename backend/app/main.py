@@ -9,8 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.db import Base, engine
+from app.routers.stt_http import router as stt_http_router
 from app.routers.transcriptions import router as transcriptions_router
-from app.routers.ws import router as ws_router
 from app.services.stt import get_stt_service
 
 settings = get_settings()
@@ -21,13 +21,27 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# WebSocket + faster-whisper streaming is enabled outside Vercel serverless deployments.
+ws_router = None
+if not settings.is_vercel:
+    try:
+        from app.routers.ws import router as _ws_router
+
+        ws_router = _ws_router
+    except ImportError as exc:
+        logger.warning("WebSocket local STT router disabled (missing optional ML deps): %s", exc)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize DB tables (for local/dev) and preload the Whisper model if enabled."""
+    """Initialize DB tables and preload the local Whisper model when running local STT."""
     Base.metadata.create_all(bind=engine)
 
-    if settings.LOAD_MODEL_ON_STARTUP:
+    if (
+        settings.LOAD_MODEL_ON_STARTUP
+        and settings.effective_stt_provider == "local"
+        and ws_router is not None
+    ):
         stt = get_stt_service()
         logger.info("Preloading Whisper model '%s' at startup...", settings.WHISPER_MODEL_SIZE)
         await asyncio.to_thread(stt.load_model)
@@ -40,7 +54,7 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "Real-time multilingual (Hinglish/Hindi/English) Speech-to-Text API "
-        "powered by faster-whisper and PostgreSQL."
+        "powered by faster-whisper / Groq Whisper and PostgreSQL."
     ),
     lifespan=lifespan,
 )
@@ -55,7 +69,9 @@ app.add_middleware(
 )
 
 app.include_router(transcriptions_router)
-app.include_router(ws_router)
+app.include_router(stt_http_router)
+if ws_router is not None:
+    app.include_router(ws_router)
 
 
 @app.get("/", tags=["health"])
@@ -66,11 +82,19 @@ def root() -> dict:
 
 @app.get("/health", tags=["health"])
 def health_check() -> dict:
-    """Health check endpoint for container orchestration and readiness probes."""
+    """Health check endpoint reporting active STT mode and capabilities."""
     stt = get_stt_service()
+    provider = settings.effective_stt_provider
+    websocket_supported = ws_router is not None and provider == "local"
+    model_name = (
+        settings.GROQ_WHISPER_MODEL if provider == "groq" else settings.WHISPER_MODEL_SIZE
+    )
     return {
         "status": "ok",
         "app": settings.APP_NAME,
-        "whisper_model": settings.WHISPER_MODEL_SIZE,
-        "model_loaded": stt.is_loaded,
+        "stt_mode": "groq_http" if provider == "groq" else "local_ws",
+        "websocket_supported": websocket_supported,
+        "groq_configured": bool(settings.GROQ_API_KEY.strip()),
+        "whisper_model": model_name,
+        "model_loaded": True if provider == "groq" else stt.is_loaded,
     }
