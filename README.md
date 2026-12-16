@@ -120,7 +120,7 @@ You can deploy both the React frontend and FastAPI backend together in **one Ver
 4. Add environment variables in Vercel:
    - `DATABASE_URL` = your Neon Postgres connection string
    - `GEMINI_API_KEY` = your Google AI Studio API key
-   - `GEMINI_LIVE_MODEL` = `gemini-4-live` *(optional; e.g., `gemini-2.5-flash-native-audio-preview-12-2025` or `gemini-transcribe-live-1`)*
+   - `GEMINI_LIVE_MODEL` = `gemini-transcribe-live-1` *(optional; e.g., `gemini-4-live` or `gemini-2.5-flash-native-audio-preview-12-2025`)*
 5. Deploy — the backend mints short-lived ephemeral tokens at `POST /api/gemini/token` (keeping `GEMINI_API_KEY` secret), and the browser streams 16 kHz PCM16 audio directly over WebSockets to Google's Gemini Live API (`BidiGenerateContentConstrained`) while saving finalized turns to Neon Postgres.
 
 *(Optional fallback: setting `GROQ_API_KEY` instead of `GEMINI_API_KEY` switches to Groq Whisper HTTP chunk transcription.)*

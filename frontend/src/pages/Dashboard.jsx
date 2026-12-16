@@ -107,6 +107,17 @@ export default function Dashboard({ notify, onNavigateLive }) {
     }
   }
 
+  function handleSpeak(item) {
+    if (!("speechSynthesis" in window)) {
+      notify?.("Text-to-speech is not supported in this browser", "error");
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(item.text);
+    utterance.lang = /[\u0900-\u097F]/.test(item.text) ? "hi-IN" : "en-IN";
+    window.speechSynthesis.speak(utterance);
+  }
+
   function openEditModal(item) {
     setEditing(item);
     setEditForm({
@@ -323,6 +334,9 @@ export default function Dashboard({ notify, onNavigateLive }) {
                         <div className="actions-cell">
                           <button className="btn btn-sm" onClick={() => setViewing(item)}>
                             View
+                          </button>
+                          <button className="btn btn-sm" onClick={() => handleSpeak(item)}>
+                            Play
                           </button>
                           <button className="btn btn-sm" onClick={() => openEditModal(item)}>
                             Edit

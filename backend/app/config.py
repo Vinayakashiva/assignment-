@@ -4,7 +4,7 @@ import os
 from functools import lru_cache
 from typing import List
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,14 +30,14 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     LOG_LEVEL: str = "INFO"
 
-    DATABASE_URL: str = _default_database_url()
+    DATABASE_URL: str = Field(default_factory=_default_database_url)
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
         """Normalize Neon/Render 'postgres://' or 'postgresql://' URLs to psycopg2."""
         if not value or not isinstance(value, str):
-            return _default_database_url()
+            value = _default_database_url()
         value = value.strip()
         if value.startswith("postgres://"):
             return "postgresql+psycopg2://" + value[len("postgres://") :]
@@ -45,12 +45,15 @@ class Settings(BaseSettings):
             return "postgresql+psycopg2://" + value[len("postgresql://") :]
         return value
 
+    def model_post_init(self, __context) -> None:
+        self.DATABASE_URL = self.normalize_database_url(self.DATABASE_URL)
+
     # STT provider ("auto" | "gemini" | "groq" | "local")
     STT_PROVIDER: str = "auto"
 
     # Google Gemini Live API settings (no GPU needed; free tier via Google AI Studio)
     GEMINI_API_KEY: str = ""
-    GEMINI_LIVE_MODEL: str = "gemini-4-live"
+    GEMINI_LIVE_MODEL: str = "gemini-transcribe-live-1"
     GEMINI_API_VERSION: str = "v1alpha"
 
     # Optional Groq Whisper HTTP fallback

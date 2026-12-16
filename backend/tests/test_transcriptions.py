@@ -354,3 +354,10 @@ def test_gemini_token_and_transliterate_endpoints(
     romanized = trans_res.json()["text"]
     assert "meeting" in romanized
     assert not any("\u0900" <= ch <= "\u097f" for ch in romanized)
+
+
+def test_postgres_url_fallback_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("POSTGRES_URL", "postgres://user:pass@ep-test.neon.tech/neondb?sslmode=require")
+    s = Settings(_env_file=None)
+    assert s.DATABASE_URL == "postgresql+psycopg2://user:pass@ep-test.neon.tech/neondb?sslmode=require"

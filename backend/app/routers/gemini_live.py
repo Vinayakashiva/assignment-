@@ -28,7 +28,7 @@ class TransliterateResponse(BaseModel):
 def _normalize_model_resource(model_name: str) -> str:
     clean = model_name.strip()
     if not clean:
-        return "models/gemini-4-live"
+        return "models/gemini-transcribe-live-1"
     return clean if clean.startswith("models/") else f"models/{clean}"
 
 
