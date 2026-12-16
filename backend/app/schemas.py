@@ -55,6 +55,7 @@ class TranscriptionUpdate(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=255)
     text: Optional[str] = Field(default=None, min_length=1)
     detected_language: Optional[str] = Field(default=None, max_length=32)
+    duration_seconds: Optional[float] = Field(default=None, ge=0.0)
 
     @field_validator("title")
     @classmethod

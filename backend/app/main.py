@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.db import Base, engine
+from app.routers.gemini_live import router as gemini_live_router
 from app.routers.stt_http import router as stt_http_router
 from app.routers.transcriptions import router as transcriptions_router
 from app.services.stt import get_stt_service
@@ -54,7 +55,7 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "Real-time multilingual (Hinglish/Hindi/English) Speech-to-Text API "
-        "powered by faster-whisper / Groq Whisper and PostgreSQL."
+        "powered by Google Gemini Live API / faster-whisper and PostgreSQL."
     ),
     lifespan=lifespan,
 )
@@ -69,6 +70,7 @@ app.add_middleware(
 )
 
 app.include_router(transcriptions_router)
+app.include_router(gemini_live_router)
 app.include_router(stt_http_router)
 if ws_router is not None:
     app.include_router(ws_router)
@@ -86,15 +88,27 @@ def health_check() -> dict:
     stt = get_stt_service()
     provider = settings.effective_stt_provider
     websocket_supported = ws_router is not None and provider == "local"
-    model_name = (
-        settings.GROQ_WHISPER_MODEL if provider == "groq" else settings.WHISPER_MODEL_SIZE
-    )
+
+    if provider == "gemini":
+        stt_mode = "gemini_live"
+        model_name = settings.GEMINI_LIVE_MODEL
+        model_loaded = True
+    elif provider == "groq":
+        stt_mode = "groq_http"
+        model_name = settings.GROQ_WHISPER_MODEL
+        model_loaded = True
+    else:
+        stt_mode = "local_ws"
+        model_name = settings.WHISPER_MODEL_SIZE
+        model_loaded = stt.is_loaded
+
     return {
         "status": "ok",
         "app": settings.APP_NAME,
-        "stt_mode": "groq_http" if provider == "groq" else "local_ws",
+        "stt_mode": stt_mode,
         "websocket_supported": websocket_supported,
+        "gemini_configured": bool(settings.GEMINI_API_KEY.strip()),
         "groq_configured": bool(settings.GROQ_API_KEY.strip()),
         "whisper_model": model_name,
-        "model_loaded": True if provider == "groq" else stt.is_loaded,
+        "model_loaded": model_loaded,
     }

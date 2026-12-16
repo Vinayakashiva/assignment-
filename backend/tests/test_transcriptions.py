@@ -16,6 +16,7 @@ os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 from app.config import Settings  # noqa: E402
 from app.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.routers import gemini_live as gemini_live_router  # noqa: E402
 from app.routers import stt_http as stt_http_router  # noqa: E402
 from app.routers import ws as ws_router  # noqa: E402
 from app.services.stt import STTService, TranscriptionResult, transliterate_devanagari_to_roman  # noqa: E402
@@ -320,3 +321,36 @@ def test_http_transcribe_chunk_partial_and_final_session_save(
     assert saved["title"] == "Standup"
     assert saved["text"] == "Haan kal meeting hai Haan kal meeting hai"
     assert saved["duration_seconds"] == pytest.approx(3.0)
+
+
+def test_gemini_token_and_transliterate_endpoints(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POST /api/gemini/token and POST /api/transliterate endpoints."""
+    monkeypatch.setattr(
+        gemini_live_router,
+        "create_gemini_ephemeral_token",
+        lambda: {
+            "token": "auth_tokens/mock-ephemeral-token",
+            "ws_url": "wss://generativelanguage.googleapis.com/ws/mock?access_token=auth_tokens/mock-ephemeral-token",
+            "model": "models/gemini-4-live",
+            "api_version": "v1alpha",
+            "expires_at": "2026-12-16T18:00:00+00:00",
+        },
+    )
+
+    token_res = client.post("/api/gemini/token")
+    assert token_res.status_code == 200
+    token_body = token_res.json()
+    assert token_body["token"] == "auth_tokens/mock-ephemeral-token"
+    assert token_body["model"] == "models/gemini-4-live"
+    assert "access_token=" in token_body["ws_url"]
+
+    trans_res = client.post(
+        "/api/transliterate",
+        json={"text": "हाँ, कल meeting में मिलते हैं"},
+    )
+    assert trans_res.status_code == 200
+    romanized = trans_res.json()["text"]
+    assert "meeting" in romanized
+    assert not any("\u0900" <= ch <= "\u097f" for ch in romanized)

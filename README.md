@@ -110,18 +110,20 @@ To use a GPU with `large-v3`, set `WHISPER_MODEL_SIZE=large-v3`, `WHISPER_DEVICE
 
 ---
 
-## Single-Project Cloud Deployment (Vercel + Neon Postgres + Groq Whisper)
+## Single-Project Cloud Deployment (Vercel + Neon Postgres + Gemini Live API)
 
-You can deploy both the React frontend and FastAPI backend together in **one Vercel project** using [vercel.json](vercel.json) and [api/index.py](api/index.py):
+You can deploy both the React frontend and FastAPI backend together in **one Vercel project** with **no GPU required** using [vercel.json](vercel.json), [api/index.py](api/index.py), and Google's **Gemini Live API**:
 
 1. Create a free PostgreSQL database on [Neon](https://neon.tech) and copy its `DATABASE_URL` (`postgresql://...?sslmode=require`).
-2. Create a free API key at [Groq Console](https://console.groq.com/keys) (`GROQ_API_KEY`).
+2. Create a free Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey) (`GEMINI_API_KEY`).
 3. Import the repository root (`.`) on Vercel (leave **Root Directory** as `./`, since `vercel.json` builds `frontend/` and routes `/api/*`, `/health`, and `/docs` to `api/index.py`).
 4. Add environment variables in Vercel:
    - `DATABASE_URL` = your Neon Postgres connection string
-   - `GROQ_API_KEY` = your Groq API key
-   - `GROQ_WHISPER_MODEL` = `whisper-large-v3-turbo` *(optional)*
-5. Deploy — the frontend automatically detects serverless mode via `/health` and streams browser-VAD WAV chunks to `POST /api/transcribe-chunk` (~0.3s latency).
+   - `GEMINI_API_KEY` = your Google AI Studio API key
+   - `GEMINI_LIVE_MODEL` = `gemini-4-live` *(optional; e.g., `gemini-2.5-flash-native-audio-preview-12-2025` or `gemini-transcribe-live-1`)*
+5. Deploy — the backend mints short-lived ephemeral tokens at `POST /api/gemini/token` (keeping `GEMINI_API_KEY` secret), and the browser streams 16 kHz PCM16 audio directly over WebSockets to Google's Gemini Live API (`BidiGenerateContentConstrained`) while saving finalized turns to Neon Postgres.
+
+*(Optional fallback: setting `GROQ_API_KEY` instead of `GEMINI_API_KEY` switches to Groq Whisper HTTP chunk transcription.)*
 
 ---
 

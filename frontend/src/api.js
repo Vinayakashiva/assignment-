@@ -23,6 +23,22 @@ export async function getHealth() {
   return handleResponse(res);
 }
 
+export async function getGeminiLiveToken() {
+  const res = await fetch(`${API_BASE}/api/gemini/token`, {
+    method: "POST",
+  });
+  return handleResponse(res);
+}
+
+export async function transliterateText(text) {
+  const res = await fetch(`${API_BASE}/api/transliterate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  return handleResponse(res);
+}
+
 export async function transcribeAudioChunk({
   wavBlob,
   language = "auto",

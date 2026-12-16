@@ -45,8 +45,15 @@ class Settings(BaseSettings):
             return "postgresql+psycopg2://" + value[len("postgresql://") :]
         return value
 
-    # STT provider ("auto" | "groq" | "local")
+    # STT provider ("auto" | "gemini" | "groq" | "local")
     STT_PROVIDER: str = "auto"
+
+    # Google Gemini Live API settings (no GPU needed; free tier via Google AI Studio)
+    GEMINI_API_KEY: str = ""
+    GEMINI_LIVE_MODEL: str = "gemini-4-live"
+    GEMINI_API_VERSION: str = "v1alpha"
+
+    # Optional Groq Whisper HTTP fallback
     GROQ_API_KEY: str = ""
     GROQ_WHISPER_MODEL: str = "whisper-large-v3-turbo"
 
@@ -79,10 +86,14 @@ class Settings(BaseSettings):
     @property
     def effective_stt_provider(self) -> str:
         provider = self.STT_PROVIDER.lower().strip()
-        if provider in ("groq", "local"):
+        if provider in ("gemini", "groq", "local"):
             return provider
-        if self.GROQ_API_KEY.strip() or self.is_vercel:
+        if self.GEMINI_API_KEY.strip():
+            return "gemini"
+        if self.GROQ_API_KEY.strip():
             return "groq"
+        if self.is_vercel:
+            return "gemini"
         return "local"
 
     @property

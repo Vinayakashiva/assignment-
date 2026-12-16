@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getHealth, getWebSocketUrl, transcribeAudioChunk } from "../api.js";
+import {
+  createTranscription,
+  getGeminiLiveToken,
+  getHealth,
+  getWebSocketUrl,
+  transcribeAudioChunk,
+  transliterateText,
+  updateTranscription,
+} from "../api.js";
 import workletUrl from "../audio/worklet.js?url";
 
 /**
@@ -25,13 +33,13 @@ function encodePcm16Wav(chunks, sampleRate = 16000) {
   view.setUint32(4, 36 + dataByteLength, true);
   writeAscii(8, "WAVE");
   writeAscii(12, "fmt ");
-  view.setUint32(16, 16, true); // PCM format chunk size
-  view.setUint16(20, 1, true); // PCM = 1
-  view.setUint16(22, 1, true); // Mono = 1
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // Byte rate
-  view.setUint16(32, 2, true); // Block align
-  view.setUint16(34, 16, true); // Bits per sample
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeAscii(36, "data");
   view.setUint32(40, dataByteLength, true);
 
@@ -56,8 +64,32 @@ function computeInt16Rms(int16View) {
   return Math.sqrt(sumSq / int16View.length);
 }
 
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function decodeWsMessage(data) {
+  if (typeof data === "string") return JSON.parse(data);
+  if (data instanceof Blob) return JSON.parse(await data.text());
+  if (data instanceof ArrayBuffer) {
+    return JSON.parse(new TextDecoder().decode(data));
+  }
+  return null;
+}
+
+function inferLanguageTag(text, selectedLanguage) {
+  if (selectedLanguage && selectedLanguage !== "auto") return selectedLanguage;
+  return /[\u0900-\u097F]/.test(text) ? "hi" : "en";
+}
+
 export default function Live({ notify, onOpenDashboard }) {
-  const [transportMode, setTransportMode] = useState("checking"); // checking | ws | http
+  const [transportMode, setTransportMode] = useState("checking"); // checking | gemini | ws | http
   const [wsStatus, setWsStatus] = useState("connecting"); // connecting | connected | disconnected | error
   const [cloudReady, setCloudReady] = useState(true);
   const [modelName, setModelName] = useState("");
@@ -80,7 +112,7 @@ export default function Live({ notify, onOpenDashboard }) {
   const [lastConfidence, setLastConfidence] = useState(null);
   const [savedSessionId, setSavedSessionId] = useState(null);
 
-  // Refs for WebSocket & audio pipeline
+  // Refs for local WS & audio pipeline
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const audioContextRef = useRef(null);
@@ -88,6 +120,17 @@ export default function Live({ notify, onOpenDashboard }) {
   const streamRef = useRef(null);
   const isRecordingRef = useRef(false);
   const shouldReconnectRef = useRef(true);
+
+  // Refs for Gemini Live direct browser WebSocket
+  const geminiWsRef = useRef(null);
+  const geminiReadyRef = useRef(false);
+  const geminiPendingChunksRef = useRef([]);
+  const geminiTurnBufferRef = useRef("");
+  const geminiTurnSamplesRef = useRef(0);
+  const geminiFlushTimerRef = useRef(null);
+  const geminiSessionIdRef = useRef(null);
+  const geminiSessionTextRef = useRef("");
+  const geminiSessionDurationRef = useRef(0);
 
   // Refs for HTTP chunk streaming + browser-side VAD
   const pcmChunksRef = useRef([]);
@@ -198,6 +241,20 @@ export default function Live({ notify, onOpenDashboard }) {
     try {
       const health = await getHealth();
       setModelName(health?.whisper_model || "");
+
+      if (health?.stt_mode === "gemini_live") {
+        setTransportMode("gemini");
+        const configured = Boolean(health.gemini_configured);
+        setCloudReady(configured);
+        setWsStatus(configured ? "connected" : "disconnected");
+        if (!configured) {
+          setWsError(
+            "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Environment Variables and redeploy."
+          );
+        }
+        return;
+      }
+
       if (health && health.websocket_supported === false) {
         setTransportMode("http");
         const configured = health.groq_configured !== false;
@@ -205,13 +262,13 @@ export default function Live({ notify, onOpenDashboard }) {
         setWsStatus("connected");
         if (!configured) {
           setWsError(
-            "GROQ_API_KEY is not configured on the server. Add GROQ_API_KEY in Vercel Environment Variables and redeploy."
+            "GROQ_API_KEY is not configured on the server. Add GROQ_API_KEY in Environment Variables and redeploy."
           );
         }
         return;
       }
     } catch {
-      // Fall back to WebSocket attempt if /health is unreachable
+      // Fall back to local WebSocket attempt if /health is unreachable
     }
 
     setTransportMode("ws");
@@ -219,12 +276,95 @@ export default function Live({ notify, onOpenDashboard }) {
     connectWebSocket();
   }, [connectWebSocket]);
 
+  const flushGeminiTurn = useCallback(async () => {
+    if (geminiFlushTimerRef.current) {
+      clearTimeout(geminiFlushTimerRef.current);
+      geminiFlushTimerRef.current = null;
+    }
+
+    const rawText = geminiTurnBufferRef.current.trim();
+    geminiTurnBufferRef.current = "";
+    const samples = geminiTurnSamplesRef.current;
+    geminiTurnSamplesRef.current = 0;
+
+    setPartialText("");
+    setIsProcessing(false);
+    if (!rawText) return;
+
+    const cur = settingsRef.current;
+    let finalText = rawText;
+    const langTag = inferLanguageTag(rawText, cur.language);
+
+    if (cur.romanize && /[\u0900-\u097F]/.test(rawText)) {
+      try {
+        const res = await transliterateText(rawText);
+        if (res?.text) finalText = res.text;
+      } catch {
+        // Keep original text if transliteration endpoint fails
+      }
+    }
+
+    const turnDuration = Number((samples / 16000).toFixed(2));
+    setFinalSegments((prev) => [...prev, finalText]);
+    setDetectedLanguage(langTag);
+
+    try {
+      if (cur.saveSession && geminiSessionIdRef.current != null) {
+        const combined = `${geminiSessionTextRef.current} ${finalText}`.trim();
+        const totalDur = Number((geminiSessionDurationRef.current + turnDuration).toFixed(2));
+        const updated = await updateTranscription(geminiSessionIdRef.current, {
+          text: combined,
+          detected_language: langTag,
+          duration_seconds: totalDur,
+        });
+        geminiSessionTextRef.current = updated.text;
+        geminiSessionDurationRef.current = updated.duration_seconds;
+        setSavedSessionId(updated.id);
+        notify?.(`Saved to History (#${updated.id})`, "success");
+      } else {
+        const created = await createTranscription({
+          title: cur.sessionTitle.trim() || null,
+          text: finalText,
+          detected_language: langTag,
+          duration_seconds: turnDuration,
+        });
+        if (cur.saveSession) {
+          geminiSessionIdRef.current = created.id;
+          geminiSessionTextRef.current = created.text;
+          geminiSessionDurationRef.current = created.duration_seconds;
+        }
+        setSavedSessionId(created.id);
+        notify?.(`Saved to History (#${created.id})`, "success");
+      }
+    } catch (err) {
+      notify?.(err.message || "Failed to save transcription to database", "error");
+    }
+  }, [notify]);
+
+  const closeGeminiSocket = useCallback(() => {
+    geminiReadyRef.current = false;
+    geminiPendingChunksRef.current = [];
+    if (geminiFlushTimerRef.current) {
+      clearTimeout(geminiFlushTimerRef.current);
+      geminiFlushTimerRef.current = null;
+    }
+    if (geminiWsRef.current) {
+      try {
+        geminiWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      geminiWsRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     initTransport();
     return () => {
       shouldReconnectRef.current = false;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       stopAudioPipeline();
+      closeGeminiSocket();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -233,7 +373,7 @@ export default function Live({ notify, onOpenDashboard }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Push live language / transliteration changes to active WebSocket session
+  // Push live language / transliteration changes to active local WebSocket session
   useEffect(() => {
     if (
       transportMode === "ws" &&
@@ -350,6 +490,155 @@ export default function Live({ notify, onOpenDashboard }) {
     }
   }
 
+  function sendGeminiAudioFrame(arrayBuffer) {
+    const gws = geminiWsRef.current;
+    if (!gws || gws.readyState !== WebSocket.OPEN || !geminiReadyRef.current) {
+      if (geminiPendingChunksRef.current.length < 16) {
+        geminiPendingChunksRef.current.push(arrayBuffer);
+      }
+      return;
+    }
+
+    geminiTurnSamplesRef.current += arrayBuffer.byteLength / 2;
+    gws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: "audio/pcm;rate=16000",
+            data: arrayBufferToBase64(arrayBuffer),
+          },
+        },
+      })
+    );
+  }
+
+  async function openGeminiSession() {
+    setWsStatus("connecting");
+    const tokenInfo = await getGeminiLiveToken();
+    const { ws_url: wsUrl, model } = tokenInfo;
+
+    const cur = settingsRef.current;
+    const languageCodes =
+      cur.language === "hi" ? ["hi-IN"] : cur.language === "en" ? ["en-US"] : [];
+    const responseModalities = model.includes("transcribe") ? ["TEXT"] : ["AUDIO"];
+
+    geminiReadyRef.current = false;
+    geminiPendingChunksRef.current = [];
+    geminiTurnBufferRef.current = "";
+    geminiTurnSamplesRef.current = 0;
+    geminiSessionIdRef.current = null;
+    geminiSessionTextRef.current = "";
+    geminiSessionDurationRef.current = 0;
+
+    const gws = new WebSocket(wsUrl);
+    geminiWsRef.current = gws;
+
+    gws.onopen = () => {
+      gws.send(
+        JSON.stringify({
+          setup: {
+            model,
+            generationConfig: {
+              responseModalities,
+            },
+            systemInstruction: {
+              parts: [
+                {
+                  text:
+                    "You are a silent real-time multilingual speech-to-text transcriber for Hindi, English, and Hinglish. " +
+                    "Listen without interrupting or generating long spoken responses.",
+                },
+              ],
+            },
+            inputAudioTranscription:
+              languageCodes.length > 0 ? { languageCodes } : {},
+          },
+        })
+      );
+    };
+
+    gws.onmessage = async (event) => {
+      try {
+        const msg = await decodeWsMessage(event.data);
+        if (!msg) return;
+
+        if (msg.error) {
+          const errMsg = msg.error.message || JSON.stringify(msg.error);
+          setWsError(`Gemini Live error: ${errMsg}`);
+          notify?.(errMsg, "error");
+          return;
+        }
+
+        if (msg.setupComplete !== undefined) {
+          geminiReadyRef.current = true;
+          setWsStatus("connected");
+          const queued = geminiPendingChunksRef.current.splice(0);
+          for (const chunk of queued) {
+            sendGeminiAudioFrame(chunk);
+          }
+          return;
+        }
+
+        const sc = msg.serverContent;
+        if (!sc) return;
+
+        const interim = sc.interimInputTranscription?.text || "";
+        const committedDelta = sc.inputTranscription?.text || "";
+
+        if (committedDelta) {
+          geminiTurnBufferRef.current = `${geminiTurnBufferRef.current} ${committedDelta}`
+            .replace(/\s+/g, " ")
+            .trim();
+        }
+
+        if (interim || committedDelta) {
+          setIsProcessing(true);
+          const preview = [geminiTurnBufferRef.current, interim]
+            .filter(Boolean)
+            .join(" ")
+            .trim();
+          setPartialText(preview);
+
+          if (geminiFlushTimerRef.current) {
+            clearTimeout(geminiFlushTimerRef.current);
+          }
+          geminiFlushTimerRef.current = setTimeout(() => {
+            flushGeminiTurn();
+          }, 1400);
+        }
+
+        if (sc.turnComplete || sc.generationComplete) {
+          if (geminiTurnBufferRef.current.trim()) {
+            flushGeminiTurn();
+          } else {
+            setIsProcessing(false);
+          }
+        }
+      } catch {
+        // Ignore non-JSON frames
+      }
+    };
+
+    gws.onerror = () => {
+      setWsStatus("error");
+      setWsError("Gemini Live WebSocket connection failed.");
+    };
+
+    gws.onclose = (event) => {
+      geminiReadyRef.current = false;
+      if (isRecordingRef.current) {
+        setWsStatus("disconnected");
+        if (event.reason || (event.code && event.code !== 1000)) {
+          setWsError(
+            `Gemini Live closed (${event.code}${event.reason ? `: ${event.reason}` : ""})`
+          );
+        }
+      } else {
+        setWsStatus(cloudReady ? "connected" : "disconnected");
+      }
+    };
+  }
+
   function stopAudioPipeline() {
     if (workletNodeRef.current) {
       try {
@@ -388,9 +677,11 @@ export default function Live({ notify, onOpenDashboard }) {
         setWsError("Connecting to transcription server... please try again in a moment.");
         return;
       }
-    } else if (transportMode === "http" && !cloudReady) {
+    } else if ((transportMode === "gemini" || transportMode === "http") && !cloudReady) {
       setWsError(
-        "GROQ_API_KEY is not configured on the server. Add it in Vercel Environment Variables and redeploy."
+        transportMode === "gemini"
+          ? "GEMINI_API_KEY is not configured on the server. Add it in Environment Variables and redeploy."
+          : "GROQ_API_KEY is not configured on the server. Add it in Environment Variables and redeploy."
       );
       return;
     }
@@ -426,7 +717,9 @@ export default function Live({ notify, onOpenDashboard }) {
       const silentGain = audioContext.createGain();
       silentGain.gain.value = 0;
 
-      if (transportMode === "ws") {
+      if (transportMode === "gemini") {
+        await openGeminiSession();
+      } else if (transportMode === "ws") {
         wsRef.current.send(
           JSON.stringify({
             type: "start",
@@ -452,7 +745,9 @@ export default function Live({ notify, onOpenDashboard }) {
           const pct = Math.min(100, Math.round(data.rms * 380));
           setMicLevel(pct);
         } else if (data.type === "audio") {
-          if (transportMode === "ws") {
+          if (transportMode === "gemini") {
+            sendGeminiAudioFrame(data.buffer);
+          } else if (transportMode === "ws") {
             if (wsRef.current?.readyState === WebSocket.OPEN) {
               wsRef.current.send(data.buffer);
             }
@@ -470,6 +765,7 @@ export default function Live({ notify, onOpenDashboard }) {
       setIsRecording(true);
     } catch (err) {
       stopAudioPipeline();
+      closeGeminiSocket();
       if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
         setMicError(
           "Microphone permission was denied. Please allow mic access in your browser settings and try again."
@@ -485,7 +781,24 @@ export default function Live({ notify, onOpenDashboard }) {
   function stopRecording() {
     stopAudioPipeline();
     setIsRecording(false);
-    if (transportMode === "ws") {
+
+    if (transportMode === "gemini") {
+      setTimeout(async () => {
+        const gws = geminiWsRef.current;
+        if (gws && gws.readyState === WebSocket.OPEN && geminiReadyRef.current) {
+          try {
+            gws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+          } catch {
+            // ignore
+          }
+        }
+        setTimeout(async () => {
+          await flushGeminiTurn();
+          closeGeminiSocket();
+          setWsStatus(cloudReady ? "connected" : "disconnected");
+        }, 350);
+      }, 80);
+    } else if (transportMode === "ws") {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         setTimeout(() => {
           if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -524,6 +837,10 @@ export default function Live({ notify, onOpenDashboard }) {
     setLastConfidence(null);
     setSavedSessionId(null);
     httpSessionIdRef.current = null;
+    geminiSessionIdRef.current = null;
+    geminiSessionTextRef.current = "";
+    geminiSessionDurationRef.current = 0;
+    geminiTurnBufferRef.current = "";
   }
 
   async function handleCopyLive() {
@@ -540,24 +857,36 @@ export default function Live({ notify, onOpenDashboard }) {
   const combinedFinalText = finalSegments.join(" ");
 
   const statusBadgeText =
-    transportMode === "http"
-      ? cloudReady
-        ? `Cloud STT ready${modelName ? ` (${modelName})` : ""}`
-        : "Cloud STT: missing GROQ_API_KEY"
-      : transportMode === "checking"
-        ? "Connecting..."
-        : `WS: ${wsStatus}`;
+    transportMode === "gemini"
+      ? !cloudReady
+        ? "Gemini Live: missing GEMINI_API_KEY"
+        : isRecording
+          ? `Gemini Live (${wsStatus})`
+          : `Gemini Live ready${modelName ? ` (${modelName})` : ""}`
+      : transportMode === "http"
+        ? cloudReady
+          ? `Cloud STT ready${modelName ? ` (${modelName})` : ""}`
+          : "Cloud STT: missing GROQ_API_KEY"
+        : transportMode === "checking"
+          ? "Connecting..."
+          : `WS: ${wsStatus}`;
 
   const statusDotClass =
-    transportMode === "http"
-      ? cloudReady
-        ? "connected"
-        : "active"
-      : wsStatus === "connected"
-        ? "connected"
-        : isRecording
+    transportMode === "gemini"
+      ? !cloudReady
+        ? "active"
+        : isRecording && wsStatus !== "connected"
           ? "active"
-          : "";
+          : "connected"
+      : transportMode === "http"
+        ? cloudReady
+          ? "connected"
+          : "active"
+        : wsStatus === "connected"
+          ? "connected"
+          : isRecording
+            ? "active"
+            : "";
 
   return (
     <div>
@@ -649,6 +978,7 @@ export default function Live({ notify, onOpenDashboard }) {
               className="select"
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
+              disabled={transportMode === "gemini" && isRecording}
             >
               <option value="auto">Auto-detect (Hinglish / Multilingual)</option>
               <option value="hi">Hindi (hi)</option>
@@ -743,7 +1073,7 @@ export default function Live({ notify, onOpenDashboard }) {
             {!combinedFinalText && !partialText ? (
               <span className="transcript-placeholder">
                 Press "Start Mic" and start speaking. Interim text appears in gray italic and
-                finalized segments persist automatically after each ~700ms pause.
+                finalized segments persist automatically on each pause.
               </span>
             ) : (
               <>
